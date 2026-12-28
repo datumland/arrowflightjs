@@ -30,6 +30,6 @@
   "devDependencies": {
     "grpc-tools": "^1.13.1",
     "ts-proto": "^2.18.1",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
