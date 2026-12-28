@@ -1,8 +1,8 @@
 import { Metadata } from 'nice-grpc';
-import type { Table } from 'apache-arrow';
+import type { RecordBatch, Table } from 'apache-arrow';
 import type { FlightServiceClient } from '../generated/Flight.js';
 import type { FlightData, Ticket } from '../generated/Flight.js';
-import { flightDataToTable } from '../ipc.js';
+import { flightDataToBatches, flightDataToTable } from '../ipc.js';
 import { tableToRows } from '../convert.js';
 
 export type TicketInput = Ticket | Buffer | Uint8Array;
@@ -60,11 +60,19 @@ export class GetOperation {
   }
 
   async execute(): Promise<FlightResult> {
-    const options = this.headers ? { metadata: Metadata(this.headers) } : undefined;
     const messages: FlightData[] = [];
-    for await (const data of this.client.doGet(this.ticket, options)) {
+    for await (const data of this.stream()) {
       messages.push(data);
     }
     return new FlightResult(messages);
+  }
+
+  batches(): AsyncGenerator<RecordBatch> {
+    return flightDataToBatches(this.stream());
+  }
+
+  private stream(): AsyncIterable<FlightData> {
+    const options = this.headers ? { metadata: Metadata(this.headers) } : undefined;
+    return this.client.doGet(this.ticket, options);
   }
 }

@@ -26,6 +26,7 @@ export interface FlightClientOptions {
   tls?: boolean;
   headers?: Record<string, string>;
   middleware?: ClientMiddleware[];
+  maxReceiveMessageLength?: number;
 }
 
 function headersMiddleware(
@@ -54,7 +55,9 @@ export class FlightClient {
       ? ChannelCredentials.createSsl()
       : ChannelCredentials.createInsecure();
 
-    this.channel = createChannel(address, creds);
+    this.channel = createChannel(address, creds, {
+      'grpc.max_receive_message_length': options.maxReceiveMessageLength,
+    });
 
     const mw: ClientMiddleware[] = [];
     if (options.headers) {

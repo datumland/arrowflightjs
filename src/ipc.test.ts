@@ -1,19 +1,23 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { tableToIPC } from 'apache-arrow';
-import type { Table } from 'apache-arrow';
-import { parseIPCMessages, flightDataToTable } from './ipc.js';
+import * as zlib from 'node:zlib';
+import { CompressionType, compressionRegistry, Table, tableToIPC } from 'apache-arrow';
+import { parseIPCMessages, flightDataToBatches, flightDataToTable } from './ipc.js';
 import { rowsToTable, tableToRows } from './convert.js';
 import type { FlightData } from './generated/Flight.js';
 
-/** Split a Table into FlightData messages, mirroring what a DoGet server sends. */
-function tableToFlightData(table: Table): FlightData[] {
-  return [...parseIPCMessages(tableToIPC(table))].map(({ header, body }) => ({
+function toFlightData(ipc: Uint8Array): FlightData[] {
+  return [...parseIPCMessages(ipc)].map(({ header, body }) => ({
     flightDescriptor: undefined,
     dataHeader: header,
     appMetadata: new Uint8Array(),
     dataBody: body,
   }));
+}
+
+/** Split a Table into FlightData messages, mirroring what a DoGet server sends. */
+function tableToFlightData(table: Table): FlightData[] {
+  return toFlightData(tableToIPC(table));
 }
 
 describe('flightDataToTable', () => {
@@ -95,5 +99,112 @@ describe('flightDataToTable', () => {
 
     assert.throws(() => flightDataToTable(metaOnly), /no data received/i);
     assert.throws(() => flightDataToTable([]), /no data received/i);
+  });
+});
+
+describe('flightDataToBatches', () => {
+  /** Yield the messages one by one, recording how many were read and whether the stream was closed. */
+  function source(messages: FlightData[], error?: Error) {
+    const state = { read: 0, closed: false };
+    async function* stream() {
+      try {
+        for (const message of messages) {
+          state.read++;
+          yield message;
+        }
+        if (error) throw error;
+      } finally {
+        state.closed = true;
+      }
+    }
+    return { state, stream: stream() };
+  }
+
+  function repeatedBatches(count: number): FlightData[] {
+    const [schema, batch] = tableToFlightData(rowsToTable([{ id: 1 }, { id: 2 }]));
+    return [schema, ...Array.from({ length: count }, () => batch)];
+  }
+
+  it('yields one record batch per batch message', async () => {
+    const { state, stream } = source(repeatedBatches(3));
+
+    const rows = [];
+    for await (const batch of flightDataToBatches(stream)) {
+      rows.push(tableToRows(new Table([batch])));
+    }
+
+    assert.deepEqual(rows, Array.from({ length: 3 }, () => [{ id: 1 }, { id: 2 }]));
+    assert.equal(state.closed, true);
+  });
+
+  it('closes the source when iteration stops early', async () => {
+    const { state, stream } = source(repeatedBatches(20));
+
+    for await (const _ of flightDataToBatches(stream)) break;
+
+    assert.equal(state.closed, true);
+    assert.ok(state.read < 20, `read ${state.read} messages`);
+  });
+
+  it('throws a source error raised after some batches', async () => {
+    const { stream } = source(repeatedBatches(3), new Error('connection lost'));
+
+    let received = 0;
+    await assert.rejects(async () => {
+      for await (const _ of flightDataToBatches(stream)) received++;
+    }, /connection lost/);
+
+    assert.ok(received > 0);
+  });
+
+  it('yields one empty batch with the schema when there are no rows', async () => {
+    const { stream } = source(repeatedBatches(0));
+
+    const batches = [];
+    for await (const batch of flightDataToBatches(stream)) batches.push(batch);
+
+    assert.equal(batches.length, 1);
+    assert.equal(batches[0].numRows, 0);
+    assert.deepEqual(batches[0].schema.names, ['id']);
+  });
+
+  it('throws when no message carries Arrow data', async () => {
+    const { stream } = source([]);
+
+    await assert.rejects(flightDataToBatches(stream).next(), /no data received/i);
+  });
+});
+
+describe('ZSTD', { skip: typeof zlib.zstdCompressSync !== 'function' }, () => {
+  const rows = Array.from({ length: 500 }, (_, id) => ({ id, name: 'repeated value' }));
+
+  function compressed(): FlightData[] {
+    const registered = compressionRegistry.get(CompressionType.ZSTD)!;
+    compressionRegistry.set(CompressionType.ZSTD, {
+      ...registered,
+      encode: (data) => zlib.zstdCompressSync(data),
+    });
+    try {
+      return toFlightData(tableToIPC(rowsToTable(rows), 'stream', CompressionType.ZSTD));
+    } finally {
+      compressionRegistry.set(CompressionType.ZSTD, registered);
+    }
+  }
+
+  it('decodes compressed data into a table', () => {
+    assert.deepEqual(tableToRows(flightDataToTable(compressed())), rows);
+  });
+
+  it('decodes compressed data into batches', async () => {
+    async function* stream() {
+      yield* compressed();
+    }
+
+    const received = [];
+    for await (const batch of flightDataToBatches(stream())) {
+      received.push(...tableToRows(new Table([batch])));
+    }
+
+    assert.deepEqual(received, rows);
   });
 });

@@ -131,6 +131,20 @@ describe('GetOperation', () => {
     assert.throws(() => result.table(), /no data received/i);
   });
 
+  it('streams record batches with the same ticket and metadata as execute()', async () => {
+    const client = mockClient(tableToFlightData(tableFromArrays({ id: [1, 2, 3] })));
+
+    let rows = 0;
+    const batches = new GetOperation(client, Buffer.from('tok'))
+      .withHeaders({ authorization: 'Bearer tok' })
+      .batches();
+    for await (const batch of batches) rows += batch.numRows;
+
+    assert.equal(rows, 3);
+    assert.deepEqual(Buffer.from(client.captured[0].ticket), Buffer.from('tok'));
+    assert.equal((client.capturedOptions[0] as any).metadata.get('authorization'), 'Bearer tok');
+  });
+
   it('withHeaders() returns this for chaining', () => {
     const client = mockClient();
     const op = new GetOperation(client, Buffer.from('t'));

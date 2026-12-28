@@ -64,6 +64,7 @@ the `tls` option. Only bare addresses and `grpc://` / `grpc+tls://` are accepted
 | `tls`        | `boolean`             | Use TLS (default `false`)          |
 | `headers`    | `Record<string, string>` | Headers sent with every RPC     |
 | `middleware` | `ClientMiddleware[]`  | nice-grpc middleware chain         |
+| `maxReceiveMessageLength` | `number` | Largest message accepted from the server, in bytes; `-1` for no limit (default 4 MiB) |
 
 ### `client.put(data)`
 
@@ -130,6 +131,20 @@ result.raw();    // FlightData[] (the raw stream)
 The whole stream is drained by `execute()`. `table()` and `rows()` are derived
 lazily and cached; reading an empty stream leaves `raw()` empty and makes
 `table()`/`rows()` throw.
+
+`batches()` reads the same stream without collecting it. It yields a `RecordBatch`
+when the next message arrives or the stream ends:
+
+```ts
+for await (const batch of client.get(ticket).batches()) {
+  // batch.schema, batch.numRows, ...
+}
+```
+
+Leaving the loop early cancels the call. A stream with a schema and no rows yields
+one empty batch; a stream with no Arrow data throws.
+
+ZSTD-compressed data is decoded in both cases and requires Node.js >= 22.15.
 
 ### `client.action(type)`
 

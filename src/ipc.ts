@@ -1,9 +1,12 @@
-import { tableFromIPC } from 'apache-arrow';
-import type { Table } from 'apache-arrow';
+import './compression.js';
+import { RecordBatchReader, tableFromIPC } from 'apache-arrow';
+import type { RecordBatch, Table } from 'apache-arrow';
 import type { FlightData } from './generated/Flight.js';
 
 // Arrow IPC encapsulated-message prefix: 0xFFFFFFFF continuation token.
 const CONTINUATION = 0xffffffff;
+
+const NO_DATA = 'no data received — DoGet stream carried no Arrow data';
 
 /** Round a byte length up to the next 8-byte boundary. */
 function pad8(n: number): number {
@@ -83,11 +86,8 @@ function readBodyLength(metadata: Buffer): number {
 }
 
 /**
- * Reassemble a stream of FlightData messages into an Arrow Table.
- *
- * Inverse of parseIPCMessages: each message's {dataHeader, dataBody} becomes one
- * encapsulated IPC message (continuation + metadata length + padded header + body),
- * terminated by an end-of-stream marker, then handed to tableFromIPC.
+ * Encapsulate one FlightData message as an Arrow IPC message: continuation +
+ * metadata length + padded header + body. Inverse of parseIPCMessages.
  *
  * The header is padded to an 8-byte boundary so the body starts aligned even when a
  * server sends an unpadded data_header. The body is emitted verbatim: the reader
@@ -95,29 +95,59 @@ function readBodyLength(metadata: Buffer): number {
  * so padding the body cannot help and would misalign a non-conformant stream.
  *
  * Messages with an empty dataHeader carry only app_metadata and contribute no Arrow
- * data, so they are skipped here (they remain visible via FlightResult.raw).
+ * data, so they produce no chunks (they remain visible via FlightResult.raw).
  */
-export function flightDataToTable(messages: FlightData[]): Table {
-  const chunks: Buffer[] = [];
+function encapsulate(msg: FlightData): Buffer[] {
+  if (msg.dataHeader.length === 0) return [];
 
-  for (const msg of messages) {
-    if (msg.dataHeader.length === 0) continue;
+  const header = Buffer.from(msg.dataHeader);
+  const paddedHeaderLen = pad8(header.length);
 
-    const header = Buffer.from(msg.dataHeader);
-    const paddedHeaderLen = pad8(header.length);
+  const prefix = Buffer.alloc(8);
+  prefix.writeUInt32LE(CONTINUATION, 0);
+  prefix.writeInt32LE(paddedHeaderLen, 4);
 
-    const prefix = Buffer.alloc(8);
-    prefix.writeUInt32LE(CONTINUATION, 0);
-    prefix.writeInt32LE(paddedHeaderLen, 4);
+  const paddedHeader = Buffer.alloc(paddedHeaderLen);
+  header.copy(paddedHeader);
 
-    const paddedHeader = Buffer.alloc(paddedHeaderLen);
-    header.copy(paddedHeader);
+  return [prefix, paddedHeader, Buffer.from(msg.dataBody)];
+}
 
-    chunks.push(prefix, paddedHeader, Buffer.from(msg.dataBody));
+async function* encapsulateStream(messages: AsyncIterable<FlightData>): AsyncGenerator<Buffer> {
+  let received = false;
+  for await (const msg of messages) {
+    const chunks = encapsulate(msg);
+    received ||= chunks.length > 0;
+    yield* chunks;
   }
+  if (!received) {
+    throw new Error(NO_DATA);
+  }
+}
+
+/**
+ * Decode a stream of FlightData messages into record batches without collecting it.
+ *
+ * RecordBatchReader leaves its source open when iteration stops early, so the source
+ * is closed here. For a DoGet stream this cancels the call.
+ */
+export async function* flightDataToBatches(
+  messages: AsyncIterable<FlightData>,
+): AsyncGenerator<RecordBatch> {
+  const source = encapsulateStream(messages);
+  try {
+    yield* await RecordBatchReader.from(source);
+  } finally {
+    await source.return(undefined);
+  }
+}
+
+/** Reassemble a complete list of FlightData messages into an Arrow Table. */
+export function flightDataToTable(messages: FlightData[]): Table {
+  const chunks = messages.flatMap(encapsulate);
 
   if (chunks.length === 0) {
-    throw new Error('no data received — DoGet stream carried no Arrow data');
+    throw new Error(NO_DATA);
   }
 
   // End-of-stream marker: continuation + zero metadata length.
